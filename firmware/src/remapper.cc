@@ -322,6 +322,14 @@ void validate_expressions() {
     }
 }
 
+void invalidate_expr_state_ptr_cache() {
+    for (uint8_t i = 0; i < NEXPRESSIONS; i++) {
+        for (auto& elem : expressions[i]) {
+            elem.state_ptr = NULL;
+        }
+    }
+}
+
 bool assign_state_slot(uint32_t usage, uint8_t hub_port, bool raw) {
     uint64_t key = (raw ? ((uint64_t) 1 << 40) : 0) | ((uint64_t) hub_port << 32) | usage;
     if (usage_state_ptr.count(key) == 0) {
@@ -379,6 +387,7 @@ void set_mapping_from_config() {
     std::unordered_map<uint32_t, uint8_t> mapped_on_layers;  // usage -> layer mask
 
     validate_expressions();
+    invalidate_expr_state_ptr_cache();
 
     reverse_mapping.clear();
     reverse_mapping_macros.clear();
@@ -389,6 +398,7 @@ void set_mapping_from_config() {
     memset(input_state, 0, sizeof(input_state));
     memset(tap_hold_state, 0, sizeof(tap_hold_state));
     memset(sticky_state, 0, sizeof(sticky_state));
+    active_ports_mask = 0;
     uint32_t gpio_in_mask_ = 0;
     uint32_t gpio_out_mask_ = 0;
 
@@ -642,6 +652,13 @@ void set_mapping_from_config() {
                 .len = sizeof(dpad_state),
                 .size = 1,
                 .bitpos = (uint16_t) ((target & 0xFFFF) - 1) & 0x03,
+            });
+        } else if ((target & 0xFFFF0000) == REGISTER_USAGE_PAGE) {
+            rev_map.our_usages.push_back((out_usage_def_t){
+                .data = (uint8_t*) registers,
+                .len = sizeof(registers),
+                .size = 8 * sizeof(registers[0]),
+                .bitpos = (uint16_t) (((target & 0xFFFF) - 1) * 8 * sizeof(registers[0])),
             });
         } else {
             bool handled = false;
@@ -1195,6 +1212,7 @@ void process_mapping(bool auto_repeat) {
 
     for (auto& rev_map : reverse_mapping) {
         uint32_t target = rev_map.target;
+        bool register_target = (target & 0xFFFF0000) == REGISTER_USAGE_PAGE;
         if (rev_map.is_relative) {
             for (auto& map_source : rev_map.sources) {
                 if ((map_source.orig_source_port != 0) &&
@@ -1245,7 +1263,7 @@ void process_mapping(bool auto_repeat) {
                             value += 1 * map_source.scaling / 1000 - rev_map.default_value;
                         }
                         if (!map_source.tap && !map_source.hold) {
-                            if (map_source.is_relative) {
+                            if (map_source.is_relative && !register_target) {
                                 if (*map_source.input_state * map_source.scaling > 0) {
                                     value += 1;
                                 }
@@ -1272,10 +1290,13 @@ void process_mapping(bool auto_repeat) {
                 }
             }
             // we don't currently have any absolute usages that can be negative
-            if (value < 0) {
+            if ((value < 0) && !register_target) {
                 value = 0;
             }
-            if (value != rev_map.default_value) {
+            if (register_target) {
+                value *= 1000;
+            }
+            if ((value != rev_map.default_value) || register_target) {
                 for (auto const& out_usage_def : rev_map.our_usages) {
                     if (out_usage_def.array_count == 0) {
                         uint32_t effective_value = value;
@@ -1636,6 +1657,9 @@ void do_handle_received_report(const uint8_t* report, int len, uint16_t interfac
 
     uint8_t interface_idx = interface_index[interface];
     uint8_t hub_port = hub_ports[interface >> 8];
+    if (hub_port != HUB_PORT_NONE) {
+        active_ports_mask |= 1 << hub_port;
+    }
 
     if (!is_rollover(report, len, interface, report_id)) {
         for (int32_t* state_ptr : array_range_usages[interface][report_id]) {
@@ -1668,47 +1692,59 @@ void handle_received_midi(uint8_t hub_port, uint8_t* midi_msg) {
     if (hub_port == 0) {
         hub_port = HUB_PORT_NONE;
     }
+    if (hub_port != HUB_PORT_NONE) {
+        active_ports_mask |= 1 << hub_port;
+    }
     uint32_t usage = 0;
-    int32_t val = 0;
+    int32_t raw_val = 0;
+    int32_t scaled_val = 0;
     // ignore cable number and CIN
     switch (midi_msg[1] & 0xF0) {
         case 0x80:  // note off
             usage = MIDI_USAGE_PAGE | ((midi_msg[1] | 0x10) << 8) | midi_msg[2];
-            val = 0;  // note off velocity not exposed
+            raw_val = 0;  // note off velocity not exposed
+            scaled_val = 0;
             break;
         case 0x90:  // note on
         case 0xA0:  // polyphonic key pressure (aftertouch)
         case 0xB0:  // control change
             usage = MIDI_USAGE_PAGE | (midi_msg[1] << 8) | midi_msg[2];
-            val = midi_msg[3];
+            raw_val = midi_msg[3];
+            scaled_val = raw_val * 255 / 127;
             break;
         case 0xC0:  // program change
         case 0xD0:  // channel pressure (aftertouch)
             usage = MIDI_USAGE_PAGE | (midi_msg[1] << 8);
-            val = midi_msg[2];
+            raw_val = midi_msg[2];
+            scaled_val = raw_val * 255 / 127;
             break;
         case 0xE0:  // pitch bend change
             usage = MIDI_USAGE_PAGE | (midi_msg[1] << 8);
-            val = (uint16_t) (midi_msg[3] << 7) | midi_msg[2];
+            raw_val = (uint16_t) (midi_msg[3] << 7) | midi_msg[2];
+            scaled_val = raw_val >> 6;
             break;
         default:
             break;
     }
     if (usage != 0) {
-        set_input_state(usage, val, 0);
+        set_input_state(usage, raw_val, scaled_val, 0);
         if (hub_port != HUB_PORT_NONE) {
-            set_input_state(usage, val, hub_port);
+            set_input_state(usage, raw_val, scaled_val, hub_port);
         }
         if (monitor_enabled) {
-            monitor_usage(usage, val, hub_port);
+            monitor_usage(usage, raw_val, hub_port);
         }
     }
 }
 
-void set_input_state(uint32_t usage, int32_t state, uint8_t hub_port) {
-    int32_t* state_ptr = get_state_ptr(usage, hub_port);
+void set_input_state(uint32_t usage, int32_t state_raw, int32_t state_scaled, uint8_t hub_port) {
+    int32_t* state_ptr = get_state_ptr(usage, hub_port, false, true);
     if (state_ptr != NULL) {
-        *state_ptr = state;
+        *state_ptr = state_raw;
+    }
+    state_ptr = get_state_ptr(usage, hub_port, false, false);
+    if (state_ptr != NULL) {
+        *state_ptr = state_scaled;
     }
 }
 
@@ -1779,6 +1815,12 @@ void update_their_descriptor_derivates() {
                         }
                         if (state_ptr_n != NULL) {
                             relative_usage_set.insert(state_ptr_n);
+                        }
+                        if (state_ptr_raw_0 != NULL) {
+                            relative_usage_set.insert(state_ptr_raw_0);
+                        }
+                        if (state_ptr_raw_n != NULL) {
+                            relative_usage_set.insert(state_ptr_raw_n);
                         }
                     }
                     if ((usage_def.size == 1) || usage_def.is_array) {
@@ -1862,7 +1904,9 @@ void update_their_descriptor_derivates() {
     for (auto& rev_map : reverse_mapping) {
         for (auto& map_source : rev_map.sources) {
             map_source.is_relative = relative_usage_set.count(map_source.input_state) > 0;
-            map_source.is_binary = (binary_usage_set.count(map_source.input_state) > 0) ||
+            map_source.is_binary = ((binary_usage_set.count(map_source.input_state) > 0) &&
+                                       (map_source.usage != H_SCROLL_USAGE) &&
+                                       !((map_source.usage >= 0x00010030) && (map_source.usage <= 0x00010039))) ||
                                    ((map_source.usage & 0xFFFF0000) == GPIO_USAGE_PAGE);
         }
         auto search = their_out_usages_flat.find(rev_map.target);
@@ -2000,9 +2044,6 @@ void set_monitor_enabled(bool enabled) {
 
 void device_connected_callback(uint16_t interface, uint16_t vid, uint16_t pid, uint8_t hub_port) {
     hub_ports[interface >> 8] = (hub_port != 0) ? hub_port : HUB_PORT_NONE;
-    if (hub_port != 0) {
-        active_ports_mask |= 1 << hub_port;
-    }
     if (our_descriptor->device_connected != nullptr) {
         our_descriptor->device_connected(interface, vid, pid);
     }
@@ -2031,6 +2072,13 @@ void handle_set_report0(uint8_t report_id, const uint8_t* buffer, uint16_t reqle
     if (our_descriptor->handle_set_report != nullptr) {
         our_descriptor->handle_set_report(report_id, buffer, reqlen);
     }
+}
+
+bool set_report0_synchronous(uint8_t report_id) {
+    if (our_descriptor->set_report_synchronous != nullptr) {
+        return our_descriptor->set_report_synchronous(report_id);
+    }
+    return false;
 }
 
 void handle_get_report_response(uint16_t interface, uint8_t report_id, uint8_t* report, uint16_t len) {
